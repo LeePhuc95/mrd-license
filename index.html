@@ -1658,20 +1658,20 @@
       border-radius: 6px;
       font-size: 13px;
       font-weight: 600;
-      color: #e2e8f0;
+      color: var(--text-main);
       cursor: pointer;
       transition: background 0.15s ease, color 0.15s ease;
       margin-bottom: 2px;
     }
 
     .table-dropdown-item:hover {
-      background: rgba(255, 255, 255, 0.08);
-      color: #38bdf8;
+      background: var(--dropdown-hover);
+      color: var(--badge-shard-color);
     }
 
     .table-dropdown-item.active {
-      background: rgba(56, 189, 248, 0.18);
-      color: #38bdf8;
+      background: var(--badge-shard-bg);
+      color: var(--badge-shard-color);
       font-weight: 700;
     }
 
@@ -1758,12 +1758,12 @@
           style="font-size: 11px; text-transform: uppercase; color: var(--text-muted); font-weight: 700; letter-spacing: 0.5px;">📦
           Bảng bản quyền</span>
         <span id="tableCountBadge"
-          style="font-size: 10px; background: rgba(255,255,255,0.08); color: var(--text-muted); padding: 1px 6px; border-radius: 10px; font-weight: 600;">1
+          style="font-size: 10px; background: var(--table-hover); border: 1px solid var(--border-color); color: var(--text-muted); padding: 1px 6px; border-radius: 10px; font-weight: 600;">1
           bảng</span>
       </div>
 
       <div id="customTableTrigger" onclick="toggleTableDropdown()"
-        style="display: flex; align-items: center; justify-content: space-between; background: #1e1e24; border: 1px solid rgba(255,255,255,0.14); color: #64b5f6; padding: 8px 12px; border-radius: 8px; font-weight: 700; font-size: 13px; cursor: pointer; user-select: none; transition: border-color 0.2s, background 0.2s;">
+        style="display: flex; align-items: center; justify-content: space-between; background: var(--input-bg); border: 1px solid var(--input-border); color: var(--badge-shard-color); padding: 8px 12px; border-radius: 8px; font-weight: 700; font-size: 13px; cursor: pointer; user-select: none; transition: border-color 0.2s, background 0.2s;">
         <span id="currentTableSelectText"
           style="overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">androidtv-x86</span>
         <span id="customTableArrow"
@@ -1771,7 +1771,7 @@
       </div>
 
       <div id="customTableDropdownMenu"
-        style="display: none; position: absolute; top: calc(100% - 6px); left: 16px; right: 16px; background: #1c1c24; border: 1px solid rgba(255,255,255,0.18); border-radius: 8px; box-shadow: 0 12px 28px rgba(0,0,0,0.7); max-height: 220px; overflow-y: auto; z-index: 100; padding: 5px;">
+        style="display: none; position: absolute; top: calc(100% - 6px); left: 16px; right: 16px; background: var(--dropdown-bg); border: 1px solid var(--dropdown-border); border-radius: 8px; box-shadow: var(--dropdown-shadow); max-height: 220px; overflow-y: auto; z-index: 100; padding: 5px;">
       </div>
     </div>
 
@@ -2783,7 +2783,7 @@
         const res = await fetch("/api/admin/login", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ password: pwd })
+          body: JSON.stringify({ password: pwd, table: currentLicenseTable })
         });
 
         let data = {};
@@ -2796,7 +2796,11 @@
           } catch (_) { }
           document.getElementById("authOverlay").style.display = "none";
           document.getElementById("authPasswordInput").value = "";
-          await loadAllData();
+          if (data.init_data) {
+            applySystemData(data.init_data);
+          } else {
+            await loadAllData(true);
+          }
         } else {
           errEl.innerText = data.message || "Mật khẩu không chính xác!";
           errEl.style.display = "block";
@@ -3043,67 +3047,90 @@
       }
     }
 
-    async function loadAllData() {
+    let lastActionInitAt = 0;
+    let lastLoadedTable = "";
+
+    function updateQuotaWidget(q) {
+      if (!q) return;
+      const exactPercent = (q.remaining / q.limit) * 100;
+      let displayPercent = exactPercent.toFixed(1);
+      if (q.used > 0 && exactPercent > 99.9) {
+        displayPercent = "99.9";
+      } else if (exactPercent >= 100 || q.used === 0) {
+        displayPercent = "100";
+      }
+
+      document.getElementById("quotaRemainingText").innerText =
+        q.remaining.toLocaleString() + " / " + q.limit.toLocaleString();
+      document.getElementById("quotaPercent").innerText = displayPercent + "%";
+      document.getElementById("quotaUsedText").innerText =
+        "Đã dùng hôm nay: " + q.used.toLocaleString() + " req";
+
+      const bar = document.getElementById("quotaProgress");
+      if (bar) {
+        bar.style.width = Math.min(100, Math.max(0, exactPercent)).toFixed(2) + "%";
+        if (exactPercent <= 20) {
+          bar.style.background = "#ef4444";
+        } else if (exactPercent <= 50) {
+          bar.style.background = "#f59e0b";
+        } else {
+          bar.style.background = "#38bdf8";
+        }
+      }
+    }
+
+    function applySystemData(data) {
+      if (!data) return;
+      systemData = data;
+      if (systemData.error) {
+        showToast(systemData.error, "warn");
+      }
+
+      if (systemData.current_table) {
+        currentLicenseTable = systemData.current_table;
+        lastLoadedTable = currentLicenseTable;
+        try {
+          localStorage.setItem("mrd_selected_license_table", currentLicenseTable);
+        } catch (_) { }
+      }
+
+      renderLicenseTableSelector();
+
+      const settingToggle = document.getElementById("settingAutoSendEmail");
+      if (settingToggle) {
+        settingToggle.checked = !!systemData.auto_send_email;
+      }
+      updateAutoEmailBadge(!!systemData.auto_send_email);
+
+      renderLicenseTable();
+      renderRomDropdowns();
+      renderRomTable();
+      renderGiftTable();
+      updateQuotaWidget(systemData.license_quota);
+    }
+
+    async function loadAllData(force = false) {
+      if (!force && Date.now() - lastActionInitAt < 1000) return;
       try {
-        const res = await fetch("/api/admin/init-data?table=" + encodeURIComponent(currentLicenseTable), {
+        const params = new URLSearchParams({ table: currentLicenseTable });
+        if (!force && systemData && systemData.db_version && lastLoadedTable === currentLicenseTable) {
+          params.set("v", String(systemData.db_version));
+          params.set("last_table", lastLoadedTable);
+        }
+        const res = await fetch("/api/admin/init-data?" + params.toString(), {
           headers: { "Authorization": "Bearer " + currentAuthToken }
         });
         if (res.status === 401) return logout();
 
-        systemData = await res.json();
-        if (systemData.error) {
-          showToast(systemData.error, "warn");
-        }
-
-        if (systemData.current_table) {
-          currentLicenseTable = systemData.current_table;
-          try {
-            localStorage.setItem("mrd_selected_license_table", currentLicenseTable);
-          } catch (_) { }
-        }
-
-        renderLicenseTableSelector();
-
-        // Cập nhật trạng thái Cài đặt Hệ thống từ D1 Database lên giao diện
-        const settingToggle = document.getElementById("settingAutoSendEmail");
-        if (settingToggle) {
-          settingToggle.checked = !!systemData.auto_send_email;
-        }
-        updateAutoEmailBadge(!!systemData.auto_send_email);
-
-        renderLicenseTable();
-        renderRomDropdowns();
-        renderRomTable();
-        renderGiftTable();
-
-        // CẬP NHẬT WIDGET ĐẾM REQUEST LICENSE
-        if (systemData.license_quota) {
-          const q = systemData.license_quota;
-          const exactPercent = (q.remaining / q.limit) * 100;
-          let displayPercent = exactPercent.toFixed(1);
-          if (q.used > 0 && exactPercent > 99.9) {
-            displayPercent = "99.9";
-          } else if (exactPercent >= 100 || q.used === 0) {
-            displayPercent = "100";
+        const data = await res.json();
+        if (data && data.unchanged) {
+          if (data.license_quota) {
+            systemData.license_quota = data.license_quota;
+            updateQuotaWidget(data.license_quota);
           }
-
-          document.getElementById("quotaRemainingText").innerText =
-            q.remaining.toLocaleString() + " / " + q.limit.toLocaleString();
-          document.getElementById("quotaPercent").innerText = displayPercent + "%";
-          document.getElementById("quotaUsedText").innerText =
-            "Đã dùng hôm nay: " + q.used.toLocaleString() + " req";
-
-          const bar = document.getElementById("quotaProgress");
-          bar.style.width = Math.min(100, Math.max(0, exactPercent)).toFixed(2) + "%";
-
-          if (exactPercent <= 20) {
-            bar.style.background = "#ef4444";
-          } else if (exactPercent <= 50) {
-            bar.style.background = "#f59e0b";
-          } else {
-            bar.style.background = "#38bdf8";
-          }
+          return;
         }
+        applySystemData(data);
       } catch (err) {
         showToast("Lỗi tải dữ liệu: " + err.message, "error");
       }
@@ -4259,7 +4286,9 @@
               unmarkMyCreatedLicense(id);
               badge.className = "badge badge-off";
               badge.innerText = "Đang gửi...";
-              triggerAutoSendEmail(id, badge);
+              setTimeout(function () {
+                loadAllData(true);
+              }, 10000);
             } else {
               badge.className = "badge badge-WAIT";
               badge.innerText = "WAIT";
@@ -4737,7 +4766,12 @@
         });
         const text = await res.text();
         try {
-          return JSON.parse(text);
+          const parsed = JSON.parse(text);
+          if (parsed && parsed.init_data) {
+            lastActionInitAt = Date.now();
+            applySystemData(parsed.init_data);
+          }
+          return parsed;
         } catch (_) {
           const stripped = text.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
           return {

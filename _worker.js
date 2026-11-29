@@ -47,10 +47,11 @@ export default {
 
     if (url.pathname === "/api/admin/login" && request.method === "POST") {
       try {
-        const { password } = await request.json();
+        const { password, table } = await request.json();
         if (password === adminPassword) {
           const sessionToken = await generateSessionToken(adminPassword);
-          return jsonResponse({ success: true, token: sessionToken });
+          const init_data = await buildInitData(env, today, table);
+          return jsonResponse({ success: true, token: sessionToken, init_data });
         }
         return jsonResponse({ success: false, message: "Mật khẩu không chính xác!" }, 401);
       } catch (e) {
@@ -61,63 +62,34 @@ export default {
     if (url.pathname === "/api/admin/init-data" && request.method === "GET") {
       if (!isAuthed) return jsonResponse({ error: "Unauthorized" }, 401);
 
-      if (!env.DB) {
-        return jsonResponse({
-          error: "Chưa liên kết CSDL D1 (tên biến 'DB') trong Settings -> Functions -> D1 database bindings của Cloudflare Pages!",
-          licenses: [],
-          rom_categories: [],
-          license_tables: ["androidtv-x86"],
-          current_table: "androidtv-x86",
-          pages_domain: env.PAGES_DOMAIN ? env.PAGES_DOMAIN.replace(/\/+$/, '') : '',
-          license_quota: { limit: 10000, used: 0, remaining: 10000 }
-        });
+      const reqTable = sanitizeLicenseName(url.searchParams.get("table"));
+      const clientVersion = Number(url.searchParams.get("v") || 0);
+      const lastTable = sanitizeLicenseName(url.searchParams.get("last_table"));
+
+      if (env.DB && clientVersion > 0 && reqTable && reqTable === lastTable) {
+        await ensureDbSchema(env);
+        const [versionRes, statsRes] = await Promise.all([
+          env.DB.prepare("SELECT req_count FROM system_stats WHERE date_key = 'SYSTEM' AND service_type = 'DB_VERSION'").first(),
+          env.DB.prepare("SELECT req_count FROM system_stats WHERE date_key = ? AND service_type = 'LICENSE'").bind(today).first()
+        ]);
+        const currentDbVersion = versionRes ? (versionRes.req_count || 0) : 0;
+        if (currentDbVersion > 0 && currentDbVersion === clientVersion) {
+          const MAX_LICENSE_REQ = 10000;
+          const licenseUsage = statsRes ? (statsRes.req_count || 0) : 0;
+          return jsonResponse({
+            unchanged: true,
+            db_version: currentDbVersion,
+            license_quota: {
+              limit: MAX_LICENSE_REQ,
+              used: licenseUsage,
+              remaining: Math.max(0, MAX_LICENSE_REQ - licenseUsage)
+            }
+          });
+        }
       }
 
-      await ensureDbSchema(env);
-      const MAX_LICENSE_REQ = 10000;
-
-      // Xác định bảng bản quyền mục tiêu
-      const reqTable = sanitizeLicenseName(url.searchParams.get("table"));
-      const regListRes = await env.DB.prepare("SELECT table_name FROM license_registries ORDER BY created_at ASC").all();
-      const allTables = (regListRes.results || []).map(r => r.table_name);
-      if (allTables.length === 0) allTables.push("androidtv-x86");
-
-      const targetTable = (reqTable && allTables.includes(reqTable)) ? reqTable : allTables[0];
-      const actualTable = `${targetTable}_license`;
-
-      // Truy vấn đồng thời dữ liệu bản quyền, sản phẩm, request quota, Gift keys, phiên bản DB và cài đặt
-      const [licensesRes, romsRes, statsRes, giftKeysRes, versionRes, autoEmailRes] = await Promise.all([
-        env.DB.prepare(`SELECT * FROM "${actualTable}" ORDER BY id DESC`).all().catch(() => ({ results: [] })),
-        env.DB.prepare("SELECT name FROM product_categories WHERE license_table = ? ORDER BY name ASC").bind(targetTable).all(),
-        env.DB.prepare("SELECT req_count FROM system_stats WHERE date_key = ? AND service_type = 'LICENSE'").bind(today).first(),
-        env.DB.prepare("SELECT * FROM gift_keys WHERE license_table = ? ORDER BY created_at DESC").bind(targetTable).all(),
-        env.DB.prepare("SELECT req_count FROM system_stats WHERE date_key = 'SYSTEM' AND service_type = 'DB_VERSION'").first(),
-        env.DB.prepare("SELECT req_count FROM system_stats WHERE date_key = 'SETTINGS' AND service_type = 'AUTO_SEND_EMAIL'").first()
-      ]);
-
-      const licenseUsage = statsRes ? (statsRes.req_count || 0) : 0;
-      const currentDbVersion = versionRes ? (versionRes.req_count || 0) : 0;
-      const licensesList = (licensesRes.results || []).map(item => ({
-        ...item,
-        prefix: item.prefix || getDevicePrefix(item.serial)
-      }));
-
-      return jsonResponse({
-        licenses: licensesList,
-        rom_categories: (romsRes.results || []).map(r => r.name),
-        gift_keys: giftKeysRes?.results || [],
-        license_tables: allTables,
-        current_table: targetTable,
-        github_repo: env.GITHUB_REPO ? String(env.GITHUB_REPO).trim() : '',
-        pages_domain: env.PAGES_DOMAIN ? env.PAGES_DOMAIN.replace(/\/+$/, '') : '',
-        db_version: currentDbVersion,
-        auto_send_email: autoEmailRes ? (autoEmailRes.req_count === 1) : false,
-        license_quota: {
-          limit: MAX_LICENSE_REQ,
-          used: licenseUsage,
-          remaining: Math.max(0, MAX_LICENSE_REQ - licenseUsage)
-        }
-      });
+      const initData = await buildInitData(env, today, reqTable);
+      return jsonResponse(initData);
     }
 
     if (url.pathname === "/api/admin/action" && request.method === "POST") {
@@ -139,10 +111,9 @@ export default {
           "update_setting_auto_email",
           "create_license_table", "rename_license_table", "delete_license_table"
         ]);
-        if (mutatingActions.has(action)) {
-          ctx.waitUntil(bumpDbVersion(env));
-        }
+        const shouldAttachInit = mutatingActions.has(action) || action === "resend_mail" || action === "reindex_all_prefixes";
 
+        const actionRes = await (async () => {
         // =====================================================================
         // THAO TÁC QUẢN LÝ BẢNG BẢN QUYỀN
         // =====================================================================
@@ -965,6 +936,29 @@ export default {
         }
 
         return jsonResponse({ success: true });
+        })();
+
+        if (mutatingActions.has(action) && actionRes.status === 200) {
+          await bumpDbVersion(env);
+        }
+
+        if (shouldAttachInit && actionRes.status === 200) {
+          try {
+            const payload = await actionRes.json();
+            if (payload && payload.success !== false) {
+              let respTable = currentTable;
+              if (action === "create_license_table" && payload.table_name) respTable = payload.table_name;
+              else if (action === "rename_license_table" && payload.new_name) respTable = payload.new_name;
+              else if (action === "delete_license_table") respTable = "";
+              payload.init_data = await buildInitData(env, today, respTable);
+            }
+            return jsonResponse(payload, 200);
+          } catch (_) {
+            return actionRes;
+          }
+        }
+
+        return actionRes;
       } catch (actErr) {
         console.error("Lỗi API Admin Action:", actErr);
         return jsonResponse({
@@ -1568,6 +1562,63 @@ function xorEncryptHex(text, key) {
     hex += b.toString(16).padStart(2, "0");
   }
   return hex;
+}
+
+async function buildInitData(env, today, reqTableRaw) {
+  if (!env.DB) {
+    return {
+      error: "Chưa liên kết CSDL D1 (tên biến 'DB') trong Settings -> Functions -> D1 database bindings của Cloudflare Pages!",
+      licenses: [],
+      rom_categories: [],
+      license_tables: ["androidtv-x86"],
+      current_table: "androidtv-x86",
+      pages_domain: env.PAGES_DOMAIN ? env.PAGES_DOMAIN.replace(/\/+$/, '') : '',
+      license_quota: { limit: 10000, used: 0, remaining: 10000 }
+    };
+  }
+
+  await ensureDbSchema(env);
+  const MAX_LICENSE_REQ = 10000;
+  const reqTable = sanitizeLicenseName(reqTableRaw);
+  const regListRes = await env.DB.prepare("SELECT table_name FROM license_registries ORDER BY created_at ASC").all();
+  const allTables = (regListRes.results || []).map(r => r.table_name);
+  if (allTables.length === 0) allTables.push("androidtv-x86");
+
+  const targetTable = (reqTable && allTables.includes(reqTable)) ? reqTable : allTables[0];
+  const actualTable = `${targetTable}_license`;
+
+  const [licensesRes, romsRes, statsRes, giftKeysRes, versionRes, autoEmailRes] = await Promise.all([
+    env.DB.prepare(`SELECT * FROM "${actualTable}" ORDER BY id DESC`).all().catch(() => ({ results: [] })),
+    env.DB.prepare("SELECT name FROM product_categories WHERE license_table = ? ORDER BY name ASC").bind(targetTable).all(),
+    env.DB.prepare("SELECT req_count FROM system_stats WHERE date_key = ? AND service_type = 'LICENSE'").bind(today).first(),
+    env.DB.prepare("SELECT * FROM gift_keys WHERE license_table = ? ORDER BY created_at DESC").bind(targetTable).all(),
+    env.DB.prepare("SELECT req_count FROM system_stats WHERE date_key = 'SYSTEM' AND service_type = 'DB_VERSION'").first(),
+    env.DB.prepare("SELECT req_count FROM system_stats WHERE date_key = 'SETTINGS' AND service_type = 'AUTO_SEND_EMAIL'").first()
+  ]);
+
+  const licenseUsage = statsRes ? (statsRes.req_count || 0) : 0;
+  const currentDbVersion = versionRes ? (versionRes.req_count || 0) : 0;
+  const licensesList = (licensesRes.results || []).map(item => ({
+    ...item,
+    prefix: item.prefix || getDevicePrefix(item.serial)
+  }));
+
+  return {
+    licenses: licensesList,
+    rom_categories: (romsRes.results || []).map(r => r.name),
+    gift_keys: giftKeysRes?.results || [],
+    license_tables: allTables,
+    current_table: targetTable,
+    github_repo: env.GITHUB_REPO ? String(env.GITHUB_REPO).trim() : '',
+    pages_domain: env.PAGES_DOMAIN ? env.PAGES_DOMAIN.replace(/\/+$/, '') : '',
+    db_version: currentDbVersion,
+    auto_send_email: autoEmailRes ? (autoEmailRes.req_count === 1) : false,
+    license_quota: {
+      limit: MAX_LICENSE_REQ,
+      used: licenseUsage,
+      remaining: Math.max(0, MAX_LICENSE_REQ - licenseUsage)
+    }
+  };
 }
 
 function jsonResponse(data, status = 200) {
